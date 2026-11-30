@@ -60,6 +60,46 @@ fn toggle_devtools(window: tauri::WebviewWindow, state: tauri::State<'_, DevTool
 
 const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36";
 
+/// Microsoft-owned hosts that belong inside the app window rather than the OS browser.
+///
+/// Matching a base domain also matches its subdomains. The sign-in chain and
+/// the Outlook app move through hosts that the original hard-coded list missed,
+/// e.g. `outlook-sdf.office.com`, `outlook-sdf.office365.com`,
+/// `sdf.outlook.cloud.microsoft`, `substrate.office.com`,
+/// `attachments.office.net` and `eur02.safelinks.protection.outlook.com`.
+/// Any of those used to hit the `open::that()` fallback below and hand the page
+/// to the OS browser mid-flow.
+///
+/// Deliberately does *not* include `microsoft.com` itself, so ordinary content
+/// links (docs, support) still open in the browser. Only the sign-in host
+/// `login.microsoft.com` is allowed.
+///
+/// Keep in sync with `MS_DOMAINS` in `src/inject.js`.
+const MS_DOMAINS: &[&str] = &[
+    "office.com",
+    "office365.com",
+    "office.net",
+    "cloud.microsoft",
+    "outlook.com",
+    "live.com",
+    "microsoftonline.com",
+    "microsoftonline.us",
+    "microsoftonline-p.com",
+    "login.microsoft.com",
+    "msauth.net",
+    "msftauth.net",
+    "msauthimages.net",
+    "msftauthimages.net",
+    "msidentity.com",
+    "microsoftazuread-sso.com",
+    "sts.windows.net",
+    "mcas.ms",
+];
+
+fn is_internal_host(host: &str) -> bool {
+    MS_DOMAINS.iter().any(|d| host == *d || host.ends_with(&format!(".{}", d)))
+}
+
 /// Simple JSON field extractor for flat objects
 fn extract_json_field(json: &str, key: &str) -> String {
     let needle = format!("\"{}\":", key);
@@ -157,23 +197,9 @@ pub fn run() {
                         return true;
                     }
 
-                    const ALLOWED_DOMAINS: &[&str] = &[
-                        "outlook.office.com",
-                        "outlook.cloud.microsoft",
-                        "outlook.office365.com",
-                        "outlook.live.com",
-                        "login.microsoftonline.com",
-                        "login.live.com",
-                        "login.microsoft.com",
-                        "aadcdn.msftauth.net",
-                        "aadcdn.msauth.net",
-                    ];
-
                     if let Some(host) = url.host_str() {
-                        for domain in ALLOWED_DOMAINS {
-                            if host == *domain || host.ends_with(&format!(".{}", domain)) {
-                                return true;
-                            }
+                        if is_internal_host(host) {
+                            return true;
                         }
                     }
 
@@ -199,19 +225,10 @@ pub fn run() {
                                 let url = uri.to_string();
                                 if !url.is_empty() {
                                     // Check if it's an auth/Outlook domain — navigate in-webview
-                                    let is_internal = [
-                                        "outlook.office.com",
-                                        "outlook.cloud.microsoft",
-                                        "outlook.office365.com",
-                                        "outlook.live.com",
-                                        "login.microsoftonline.com",
-                                        "login.live.com",
-                                        "login.microsoft.com",
-                                        "aadcdn.msftauth.net",
-                                        "aadcdn.msauth.net",
-                                    ].iter().any(|domain| {
-                                        url.contains(domain)
-                                    });
+                                    let is_internal = url::Url::parse(&url)
+                                        .ok()
+                                        .and_then(|u| u.host_str().map(is_internal_host))
+                                        .unwrap_or(false);
 
                                     if is_internal {
                                         // Use the webview from the signal source
@@ -379,4 +396,70 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_internal_host;
+
+    #[test]
+    fn allows_outlook_and_identity_hosts() {
+        for host in [
+            "outlook.office.com",
+            "outlook.cloud.microsoft",
+            "outlook.office365.com",
+            "outlook.live.com",
+            "login.microsoftonline.com",
+            "login.microsoft.com",
+            "login.live.com",
+            "aadcdn.msftauth.net",
+            "aadcdn.msauth.net",
+            "sts.windows.net",
+        ] {
+            assert!(is_internal_host(host), "{host} should stay in-app");
+        }
+    }
+
+    #[test]
+    fn allows_infra_subdomains_the_old_list_missed() {
+        // Regression: these are real hosts the app visits but the original
+        // nine-entry allowlist did not match, so they bounced to the browser.
+        for host in [
+            "outlook-sdf.office.com",
+            "outlook-sdf.office365.com",
+            "sdf.outlook.cloud.microsoft",
+            "substrate.office.com",
+            "attachments.office.net",
+            "officeapps.live.com",
+            "eur02.safelinks.protection.outlook.com",
+            "outlook.office.com.mcas.ms",
+            "login.microsoftonline.com",
+        ] {
+            assert!(is_internal_host(host), "{host} should stay in-app");
+        }
+    }
+
+    #[test]
+    fn rejects_unrelated_and_broad_microsoft_content_hosts() {
+        // Content links must keep opening in the browser.
+        for host in [
+            "learn.microsoft.com",
+            "www.microsoft.com",
+            "support.microsoft.com",
+            "example.com",
+            "notoutlook.office.com.evil.test",
+            "github.com",
+            "youtube.com",
+        ] {
+            assert!(!is_internal_host(host), "{host} should open externally");
+        }
+    }
+
+    #[test]
+    fn does_not_match_suffix_of_unrelated_domain() {
+        // Guard against naive substring/suffix matching.
+        assert!(!is_internal_host("evil-office.com"));
+        assert!(!is_internal_host("office.com.evil.test"));
+        assert!(!is_internal_host("microsoftonline.com.evil.test"));
+    }
 }

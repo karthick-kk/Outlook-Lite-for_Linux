@@ -12,6 +12,40 @@
     badgeCount: -1
   };
 
+  // Microsoft 365 / Outlook / identity hosts that may navigate inside the app.
+  // Kept in sync with MS_DOMAINS in src-tauri/src/lib.rs. Matching on base
+  // domains (office.com, cloud.microsoft, ...) so that real infra subdomains
+  // such as outlook-sdf.office.com, substrate.office.com or
+  // sdf.outlook.cloud.microsoft stay in-app instead of bouncing to the OS
+  // browser via Rust's on_navigation open::that() fallback.
+  // Note: plain "microsoft.com" is intentionally absent so content links
+  // (docs, support) still open in the browser; only login.microsoft.com is allowed.
+  var MS_DOMAINS = [
+    "office.com",
+    "office365.com",
+    "office.net",
+    "cloud.microsoft",
+    "outlook.com",
+    "live.com",
+    "microsoftonline.com",
+    "microsoftonline.us",
+    "microsoftonline-p.com",
+    "login.microsoft.com",
+    "msauth.net",
+    "msftauth.net",
+    "msauthimages.net",
+    "msftauthimages.net",
+    "msidentity.com",
+    "microsoftazuread-sso.com",
+    "sts.windows.net",
+    "mcas.ms"
+  ];
+  function isMsHost(host) {
+    return MS_DOMAINS.some(function (d) {
+      return host === d || host.endsWith("." + d);
+    });
+  }
+
   // ---------------------------------------------------------------------------
   // 1. AudioContext.createBufferSource hook
   // ---------------------------------------------------------------------------
@@ -168,22 +202,7 @@
 
     try {
       var url = new URL(href, window.location.origin);
-      var host = url.hostname;
-      var allowed = [
-        "outlook.office.com",
-        "outlook.cloud.microsoft",
-        "outlook.office365.com",
-        "outlook.live.com",
-        "login.microsoftonline.com",
-        "login.live.com",
-        "login.microsoft.com",
-        "aadcdn.msftauth.net",
-        "aadcdn.msauth.net"
-      ];
-      var isAllowed = allowed.some(function(d) {
-        return host === d || host.endsWith("." + d);
-      });
-      if (!isAllowed) {
+      if (!isMsHost(url.hostname)) {
         e.preventDefault();
         e.stopPropagation();
         window.__ofl_state.pendingUrls.push(url.href);
@@ -191,32 +210,25 @@
     } catch(ex) {}
   }, true);
 
-  // Also override window.open for target="_blank" links
+  // Also override window.open.
+  //
+  // WebKitGTK only opens programmatic popups if the host app handles the
+  // WebKitWebView "create" signal (wry's on_new_window), which this app does
+  // not. origOpen() therefore returns null and MSAL/Outlook falls back to its
+  // redirect sign-in flow, which navigates the main webview in place. The job
+  // of this override is only to keep Microsoft auth/Outlook hosts off the
+  // pendingUrls queue — otherwise Rust would hand them to the OS browser.
+  // Genuine external links (e.g. a mail body link) are still handed off.
   var origOpen = window.open;
   window.open = function(url) {
     if (!url) return origOpen.apply(this, arguments);
     try {
       var parsed = new URL(url, window.location.origin);
-      var host = parsed.hostname;
-      var allowed = [
-        "outlook.office.com",
-        "outlook.cloud.microsoft",
-        "outlook.office365.com",
-        "outlook.live.com",
-        "login.microsoftonline.com",
-        "login.live.com",
-        "login.microsoft.com",
-        "aadcdn.msftauth.net",
-        "aadcdn.msauth.net"
-      ];
-      var isAllowed = allowed.some(function(d) {
-        return host === d || host.endsWith("." + d);
-      });
-      if (!isAllowed) {
+      if (!isMsHost(parsed.hostname)) {
         window.__ofl_state.pendingUrls.push(parsed.href);
         return null;
       }
-    } catch(ex) {}
+    } catch (ex) {}
     return origOpen.apply(this, arguments);
   };
 })();
